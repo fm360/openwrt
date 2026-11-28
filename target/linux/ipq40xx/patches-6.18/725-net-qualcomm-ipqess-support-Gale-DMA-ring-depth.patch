@@ -1,0 +1,292 @@
+Subject: [PATCH] net: qualcomm: ipqess: support Gale DMA ring depth
+
+The Google WiFi OEM essedma driver selects 512 descriptors for each TX
+and RX DMA ring. Allow the board to select that fixed depth in its
+device tree. The default stays at 128 descriptors and ethtool reports
+the configured depth. Keep index wraparound and cleanup tied to the
+allocated depth, including unwinding a partial RX refill at probe.
+
+---
+diff --git a/drivers/net/ethernet/qualcomm/ipqess/ipqess.c b/drivers/net/ethernet/qualcomm/ipqess/ipqess.c
+index 2b1b57f..0ae3170 100644
+--- a/drivers/net/ethernet/qualcomm/ipqess/ipqess.c
++++ b/drivers/net/ethernet/qualcomm/ipqess/ipqess.c
+@@ -99,15 +99,15 @@ static int ipqess_tx_ring_alloc(struct ipqess *ess)
+ 		tx_ring->ess = ess;
+ 		tx_ring->ring_id = i;
+ 		tx_ring->idx = i * 4;
+-		tx_ring->count = IPQESS_TX_RING_SIZE;
++		tx_ring->count = ess->ring_size;
+ 		tx_ring->nq = netdev_get_tx_queue(ess->netdev, i);
+
+-		size = sizeof(struct ipqess_buf) * IPQESS_TX_RING_SIZE;
++		size = sizeof(struct ipqess_buf) * tx_ring->count;
+ 		tx_ring->buf = devm_kzalloc(dev, size, GFP_KERNEL);
+ 		if (!tx_ring->buf)
+ 			return -ENOMEM;
+
+-		size = sizeof(struct ipqess_tx_desc) * IPQESS_TX_RING_SIZE;
++		size = sizeof(struct ipqess_tx_desc) * tx_ring->count;
+ 		tx_ring->hw_desc = dmam_alloc_coherent(dev, size, &tx_ring->dma,
+ 						       GFP_KERNEL);
+ 		if (!tx_ring->hw_desc)
+@@ -125,7 +125,7 @@ static int ipqess_tx_ring_alloc(struct ipqess *ess)
+ 		ipqess_m32(ess, IPQESS_TPD_PROD_IDX_MASK << IPQESS_TPD_PROD_IDX_SHIFT,
+ 			   idx, IPQESS_REG_TPD_IDX_Q(tx_ring->idx));
+ 		ipqess_w32(ess, IPQESS_REG_TX_SW_CONS_IDX_Q(tx_ring->idx), idx);
+-		ipqess_w32(ess, IPQESS_REG_TPD_RING_SIZE, IPQESS_TX_RING_SIZE);
++		ipqess_w32(ess, IPQESS_REG_TPD_RING_SIZE, tx_ring->count);
+ 	}
+
+ 	return 0;
+@@ -157,10 +157,10 @@ static void ipqess_tx_ring_free(struct ipqess *ess)
+ 	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++) {
+ 		int j;
+
+-		if (ess->tx_ring[i].hw_desc)
++		if (!ess->tx_ring[i].hw_desc)
+ 			continue;
+
+-		for (j = 0; j < IPQESS_TX_RING_SIZE; j++) {
++		for (j = 0; j < ess->tx_ring[i].count; j++) {
+ 			struct ipqess_buf *buf = &ess->tx_ring[i].buf[j];
+
+ 			ipqess_tx_unmap_and_free(&ess->pdev->dev, buf);
+@@ -173,6 +173,8 @@ static void ipqess_tx_ring_free(struct ipqess *ess)
+ static int ipqess_rx_buf_prepare(struct ipqess_buf *buf,
+ 				 struct ipqess_rx_ring *rx_ring)
+ {
++	u32 ring_mask = rx_ring->ess->ring_size - 1;
++
+ 	memset(buf->skb->data, 0, sizeof(struct ipqess_rx_desc));
+
+ 	buf->dma = dma_map_single(rx_ring->ppdev, buf->skb->data,
+@@ -185,10 +187,10 @@ static int ipqess_rx_buf_prepare(struct ipqess_buf *buf,
+
+ 	buf->length = IPQESS_RX_HEAD_BUFF_SIZE;
+ 	rx_ring->hw_desc[rx_ring->head] = (struct ipqess_rx_desc *)buf->dma;
+-	rx_ring->head = (rx_ring->head + 1) % IPQESS_RX_RING_SIZE;
++	rx_ring->head = (rx_ring->head + 1) & ring_mask;
+
+ 	ipqess_m32(rx_ring->ess, IPQESS_RFD_PROD_IDX_BITS,
+-		   (rx_ring->head + IPQESS_RX_RING_SIZE - 1) % IPQESS_RX_RING_SIZE,
++		   (rx_ring->head - 1) & ring_mask,
+ 		   IPQESS_REG_RFD_IDX_Q(rx_ring->idx));
+
+ 	return 0;
+@@ -243,6 +245,8 @@ static void ipqess_refill_work(struct work_struct *work)
+
+ static int ipqess_rx_ring_alloc(struct ipqess *ess)
+ {
++	size_t buf_size = sizeof(struct ipqess_buf) * ess->ring_size;
++	size_t desc_size = sizeof(struct ipqess_rx_desc) * ess->ring_size;
+ 	int i;
+
+ 	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++) {
+@@ -254,34 +258,32 @@ static int ipqess_rx_ring_alloc(struct ipqess *ess)
+ 		ess->rx_ring[i].idx = i * 2;
+
+ 		ess->rx_ring[i].buf = devm_kzalloc(&ess->pdev->dev,
+-						   sizeof(struct ipqess_buf) * IPQESS_RX_RING_SIZE,
+-						   GFP_KERNEL);
++						   buf_size, GFP_KERNEL);
+
+ 		if (!ess->rx_ring[i].buf)
+ 			return -ENOMEM;
+
+ 		ess->rx_ring[i].hw_desc =
+-			dmam_alloc_coherent(&ess->pdev->dev,
+-					    sizeof(struct ipqess_rx_desc) * IPQESS_RX_RING_SIZE,
++			dmam_alloc_coherent(&ess->pdev->dev, desc_size,
+ 					    &ess->rx_ring[i].dma, GFP_KERNEL);
+
+ 		if (!ess->rx_ring[i].hw_desc)
+ 			return -ENOMEM;
+
+-		for (j = 0; j < IPQESS_RX_RING_SIZE; j++)
+-			if (ipqess_rx_buf_alloc(&ess->rx_ring[i]) < 0)
+-				return -ENOMEM;
+-
+ 		ess->rx_refill[i].rx_ring = &ess->rx_ring[i];
+ 		INIT_WORK(&ess->rx_refill[i].refill_work, ipqess_refill_work);
+
++		for (j = 0; j < ess->ring_size; j++)
++			if (ipqess_rx_buf_alloc(&ess->rx_ring[i]) < 0)
++				return -ENOMEM;
++
+ 		ipqess_w32(ess, IPQESS_REG_RFD_BASE_ADDR_Q(ess->rx_ring[i].idx),
+ 			   (u32)(ess->rx_ring[i].dma));
+ 	}
+
+ 	ipqess_w32(ess, IPQESS_REG_RX_DESC0,
+ 		   (IPQESS_RX_HEAD_BUFF_SIZE << IPQESS_RX_BUF_SIZE_SHIFT) |
+-		   (IPQESS_RX_RING_SIZE << IPQESS_RFD_RING_SIZE_SHIFT));
++		   (ess->ring_size << IPQESS_RFD_RING_SIZE_SHIFT));
+
+ 	return 0;
+ }
+@@ -293,10 +295,16 @@ static void ipqess_rx_ring_free(struct ipqess *ess)
+ 	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++) {
+ 		int j;
+
++		if (!ess->rx_ring[i].hw_desc)
++			continue;
++
+ 		cancel_work_sync(&ess->rx_refill[i].refill_work);
+ 		atomic_set(&ess->rx_ring[i].refill_count, 0);
+
+-		for (j = 0; j < IPQESS_RX_RING_SIZE; j++) {
++		for (j = 0; j < ess->ring_size; j++) {
++			if (!ess->rx_ring[i].buf[j].skb)
++				continue;
++
+ 			dma_unmap_single(&ess->pdev->dev,
+ 					 ess->rx_ring[i].buf[j].dma,
+ 					 ess->rx_ring[i].buf[j].length,
+@@ -319,6 +327,7 @@ static struct net_device_stats *ipqess_get_stats(struct net_device *netdev)
+
+ static int ipqess_rx_poll(struct ipqess_rx_ring *rx_ring, int budget)
+ {
++	u32 ring_size = rx_ring->ess->ring_size;
+ 	u32 length = 0, num_desc, tail, rx_ring_tail;
+ 	int done = 0;
+
+@@ -343,7 +352,7 @@ static int ipqess_rx_poll(struct ipqess_rx_ring *rx_ring, int budget)
+
+ 		skb = xchg(&rx_ring->buf[rx_ring_tail].skb, NULL);
+ 		rd = (struct ipqess_rx_desc *)skb->data;
+-		rx_ring_tail = IPQESS_NEXT_IDX(rx_ring_tail, IPQESS_RX_RING_SIZE);
++		rx_ring_tail = IPQESS_NEXT_IDX(rx_ring_tail, ring_size);
+
+ 		/* Check if RRD is valid */
+ 		if (!(rd->rrd7 & cpu_to_le16(IPQESS_RRD_DESC_VALID))) {
+@@ -375,18 +384,20 @@ static int ipqess_rx_poll(struct ipqess_rx_ring *rx_ring, int budget)
+ 						 rx_ring->buf[rx_ring_tail].length,
+ 						 DMA_FROM_DEVICE);
+
++				rx_ring->buf[rx_ring_tail].skb = NULL;
+ 				skb_put(skb_temp, min(size_remaining, IPQESS_RX_HEAD_BUFF_SIZE));
+ 				if (skb_prev)
+-					skb_prev->next = rx_ring->buf[rx_ring_tail].skb;
++					skb_prev->next = skb_temp;
+ 				else
+-					skb_shinfo(skb)->frag_list = rx_ring->buf[rx_ring_tail].skb;
+-				skb_prev = rx_ring->buf[rx_ring_tail].skb;
+-				rx_ring->buf[rx_ring_tail].skb->next = NULL;
++					skb_shinfo(skb)->frag_list = skb_temp;
++				skb_prev = skb_temp;
++				skb_temp->next = NULL;
+
+-				skb->data_len += rx_ring->buf[rx_ring_tail].skb->len;
+-				size_remaining -= rx_ring->buf[rx_ring_tail].skb->len;
++				skb->data_len += skb_temp->len;
++				size_remaining -= skb_temp->len;
+
+-				rx_ring_tail = IPQESS_NEXT_IDX(rx_ring_tail, IPQESS_RX_RING_SIZE);
++				rx_ring_tail = IPQESS_NEXT_IDX(rx_ring_tail,
++							       ring_size);
+ 			}
+
+ 		} else {
+@@ -437,7 +448,7 @@ skip:
+ 			if (ipqess_rx_buf_alloc_napi(rx_ring)) {
+ 				num_desc = atomic_add_return(num_desc,
+ 							     &rx_ring->refill_count);
+-				if (num_desc >= DIV_ROUND_UP(IPQESS_RX_RING_SIZE * 4, 7))
++				if (num_desc >= DIV_ROUND_UP(ring_size * 4, 7))
+ 					schedule_work(&rx_ring->ess->rx_refill[rx_ring->ring_id].refill_work);
+ 				break;
+ 			}
+@@ -682,7 +693,7 @@ static u16 ipqess_tx_desc_available(struct ipqess_tx_ring *tx_ring)
+ 	u16 count = 0;
+
+ 	if (tx_ring->tail <= tx_ring->head)
+-		count = IPQESS_TX_RING_SIZE;
++		count = tx_ring->count;
+
+ 	count += tx_ring->tail - tx_ring->head - 1;
+
+@@ -1152,7 +1163,7 @@ static int ipqess_hw_init(struct ipqess *ess)
+
+ 	err = ipqess_rx_ring_alloc(ess);
+ 	if (err)
+-		return err;
++		goto err_rx_ring_free;
+
+ 	err = ipqess_tx_ring_alloc(ess);
+ 	if (err)
+@@ -1262,6 +1273,20 @@ static int ipqess_axi_probe(struct platform_device *pdev)
+ 	ess = netdev_priv(netdev);
+ 	ess->netdev = netdev;
+ 	ess->pdev = pdev;
++	ess->ring_size = IPQESS_DEFAULT_RING_SIZE;
++	if (of_property_present(np, "qcom,dma-ring-size")) {
++		err = of_property_read_u32(np, "qcom,dma-ring-size",
++					   &ess->ring_size);
++		if (err)
++			return err;
++
++		/* Index wraparound uses a power-of-two ring size. */
++		if (ess->ring_size != IPQESS_DEFAULT_RING_SIZE &&
++		    ess->ring_size != IPQESS_GALE_RING_SIZE)
++			return dev_err_probe(&pdev->dev, -EINVAL,
++					     "invalid qcom,dma-ring-size: %u\n",
++					     ess->ring_size);
++	}
+ 	spin_lock_init(&ess->stats_lock);
+ 	SET_NETDEV_DEV(netdev, &pdev->dev);
+ 	platform_set_drvdata(pdev, netdev);
+@@ -1338,7 +1363,7 @@ static int ipqess_axi_probe(struct platform_device *pdev)
+ 	netdev->watchdog_timeo = 5 * HZ;
+ 	netdev->base_addr = (u32)ess->hw_addr;
+ 	netdev->max_mtu = 9000;
+-	netdev->gso_max_segs = IPQESS_TX_RING_SIZE / 2;
++	netdev->gso_max_segs = IPQESS_DEFAULT_RING_SIZE / 2;
+
+ 	ipqess_set_ethtool_ops(netdev);
+
+diff --git a/drivers/net/ethernet/qualcomm/ipqess/ipqess.h b/drivers/net/ethernet/qualcomm/ipqess/ipqess.h
+index 4dcca9f..ac40e37 100644
+--- a/drivers/net/ethernet/qualcomm/ipqess/ipqess.h
++++ b/drivers/net/ethernet/qualcomm/ipqess/ipqess.h
+@@ -22,9 +22,9 @@
+
+ #define IPQESS_TPD_FROM_CPU_SHIFT 25
+
+-#define IPQESS_RX_RING_SIZE 128
++#define IPQESS_DEFAULT_RING_SIZE 128
++#define IPQESS_GALE_RING_SIZE 512
+ #define IPQESS_RX_HEAD_BUFF_SIZE 1540
+-#define IPQESS_TX_RING_SIZE 128
+ #define IPQESS_MAX_RX_QUEUE 8
+ #define IPQESS_MAX_TX_QUEUE 16
+
+@@ -162,6 +162,7 @@ struct ipqess_rx_ring_refill {
+ struct ipqess {
+ 	struct net_device *netdev;
+ 	void __iomem *hw_addr;
++	u32 ring_size;
+
+ 	struct clk *ess_clk;
+ 	struct reset_control *ess_rst;
+diff --git a/drivers/net/ethernet/qualcomm/ipqess/ipqess_ethtool.c b/drivers/net/ethernet/qualcomm/ipqess/ipqess_ethtool.c
+index 90dbbc8..a49f722 100644
+--- a/drivers/net/ethernet/qualcomm/ipqess/ipqess_ethtool.c
++++ b/drivers/net/ethernet/qualcomm/ipqess/ipqess_ethtool.c
+@@ -144,10 +144,12 @@ static void ipqess_get_ringparam(struct net_device *netdev,
+ 				 struct kernel_ethtool_ringparam *kernel_ering,
+ 				 struct netlink_ext_ack *extack)
+ {
+-	ring->tx_max_pending = IPQESS_TX_RING_SIZE;
+-	ring->rx_max_pending = IPQESS_RX_RING_SIZE;
+-	ring->tx_pending = IPQESS_TX_RING_SIZE;
+-	ring->rx_pending = IPQESS_RX_RING_SIZE;
++	struct ipqess *ess = netdev_priv(netdev);
++
++	ring->tx_max_pending = ess->ring_size;
++	ring->rx_max_pending = ess->ring_size;
++	ring->tx_pending = ess->ring_size;
++	ring->rx_pending = ess->ring_size;
+ }
+
+ static void ipqess_get_channels(struct net_device *netdev,

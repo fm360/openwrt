@@ -34,14 +34,18 @@ The main authorities for this port are the exact Gale firmware artifacts:
 The FIT `kernel@1` extraction is byte-identical to `vmlinux_raw.bin`.
 `gale_v1.dts` is a byte-identical `dtc` round-trip of FIT `fdt@8`.
 
-The current `vmlinux-to-elf` output contains the correct OEM kernel bytes, but
-several recovered kallsyms names do not point to valid function boundaries.
-For example, the recovered `__netif_receive_skb_core` address lands on a return
-instruction. Therefore exact module disassembly and extracted Gale policy files
-are treated as binary-confirmed evidence; matching ChromiumOS source is used to
-explain kernel-core behavior that cannot yet be reliably named in the IDB.
-Modern ethtool, DSA, and nftables changes are explicitly classified as ports or
-adaptations rather than OEM code.
+The OEM banner in IDA matches the extracted modules' Linux
+3.18.0-20714-gcb1966e3e030. The reconstructed IDB places the image at
+`0xc0300000`, while the linked base is `0xc0208000`. Eight kernel export
+records line up with their strings and implementations after adding
+`0xf8000` to the linked addresses. For example, IDA shows the actual
+`napi_gro_receive` implementation at `0xc093ea60`.
+
+The `fast_nat_recv` export resolves to linked address `0xc0e0eb80`.
+The translated `__netif_receive_skb_core` loads that exact slot at IDB
+address `0xc093d330` and calls it at `0xc093d354`.
+`shortcut-fe-cm.ko` assigns `sfe_cm_recv` at `sfe_cm_set_stop` (`0x16a8`).
+This ties the receive hook to the shipped binary as well as the source.
 
 ## Stock fast-path architecture
 
@@ -137,6 +141,12 @@ The EDMA interrupt moderation register uses two-microsecond ticks. Stock
 defaults are 64 microseconds for RX (`0x20`) and 160 microseconds for TX
 (`0x50`).
 
+`essedma.ko` initializes 512 descriptors per TX and RX ring in
+`edma_axi_probe` (`0x458`). `edma_configure` (`0x32e0`) writes the two
+sizes to hardware. `edma_poll` (`0x3ca8`) also batches RX refill in groups
+of 16 and flushes the remainder at the end of the poll. The Gale v1 DTS
+selects linear RX buffers with `qcom,page-mode = <0>`.
+
 ## Stock dual-band mesh and STP policy
 
 Gale does not use batman-adv, bonding, or a proprietary kernel multipath
@@ -183,8 +193,8 @@ do not indicate a 5 GHz driver failure.
 
 ## Existing OpenWrt implementation
 
-This clone uses Linux 6.18.38 and already has a modern IPQESS plus QCA8K DSA
-stack. It provides:
+The refreshed Gale build uses Linux 6.18.64 on OpenWrt upstream
+`9f5cd5e03c`. Its IPQESS and QCA8K DSA stack provides:
 
 - Four RX and four TX netdev queues
 - RSS over hardware rings 0, 2, 4, and 6
@@ -206,9 +216,11 @@ disabled.
 | Patch 722 four DSA TX queues | `gale-platform.conf` assigns four XPS queues to both OEM netdevs | DSA topology adaptation |
 | Patch 723 ring reporting | Linux 6.18 ethtool requirements and Gale runtime diagnostics | OpenWrt compatibility fix |
 | Patch 724 exact RSS table | `gale-platform.conf` raw RSS patterns | Direct policy port via DT |
+| Patch 725 fixed 512-descriptor rings | `essedma.ko` probe and register setup | Direct policy port via DT |
 | nftables flow offload | `shortcut-fe*.ko` and `traffic-acceleration.conf` | Maintained functional substitute for SFE |
 | Shared-master RPS masks | Separate OEM LAN/WAN masks in `gale-platform.conf` | DSA topology adaptation |
 | `gale-stp-policy` | `ap-mesh.conf` ordering and IDA-recovered `StpPlugin` policy | Direct policy port plus deterministic netifd adaptation |
+| Per-TID CoDel and aggregation | `mac80211.ko` and `ap-wireless-qos.conf` | Factory values with modern mac80211 and ath10k interfaces |
 
 ### Kernel patch 720: configurable interrupt moderation
 
@@ -251,7 +263,7 @@ ethtool -K eth0 rxhash off
 the fixed four RX rings through the Linux 6.18 `get_rx_ring_count` callback.
 The legacy ethtool ioctl uses that callback to validate RSS indirection-table
 updates, so it is required for manual `ethtool -X` adjustments. It also reports
-four RX/TX channels and the current 128-descriptor ring sizes.
+four RX/TX channels. Patch 725 reports the configured descriptor count.
 
 ### Kernel patch 724: exact OEM RSS table
 
@@ -261,6 +273,15 @@ Google Wifi DTS contains the exact values written by OEM
 `/etc/init/gale-platform.conf`; the driver validates every ring selector before
 programming the hardware. Other IPQ40xx boards retain the standard four-queue
 table.
+
+### Kernel patch 725: OEM DMA ring depth
+
+Gale's device tree sets `qcom,dma-ring-size = <512>`. Each of the four RX
+and four TX rings uses that depth for allocation, register programming,
+index wraparound, and ethtool reporting. Other boards default to 128.
+The extra 1,536 RX buffers provide room for longer bursts and consume
+several MiB of RAM. Measure throughput, tail drops, and latency under load
+on hardware before attributing a throughput improvement to ring depth.
 
 ### OpenWrt policy
 
@@ -284,7 +305,7 @@ and applies the coordinated stock policy:
 - active EDMA TX IRQ masks `4,4,1,2` and RX IRQ masks `1,2,4,8`
 - Ethernet XPS masks `1,2,4,8` and 256 RFS entries per receive queue
 - direction-neutral DSA-master RPS masks `6,5,3,6`
-- 2.4 GHz IRQ/RPS masks `1/8` and 5 GHz IRQ/RPS masks `8/7`
+- 2.4 GHz IRQ/AP RPS masks `1/8` and 5 GHz IRQ/AP RPS masks `8/7`
 - all XHCI interrupts on CPU2
 - RPS mask `1` for true 802.11s mesh interfaces on either radio
 
@@ -297,6 +318,12 @@ Stock could select different LAN and WAN RPS CPUs because it exposed two EDMA
 netdevs. Modern DSA performs RPS on the shared IPQESS master before port demux,
 so the helper uses the union of Google's LAN and WAN masks. This preserves the
 CPU-avoidance policy but cannot be a bit-for-bit per-port reproduction.
+
+The mesh RPS exception comes from OEM `ap-mesh.conf`, which assigns mask
+`1` on Gale to both 802.11s netdevs. That role-specific setting takes
+precedence over the AP masks in `gwifi_init.sh`. CPU3 stays outside the
+Ethernet RSS receive set. It still handles 2.4 GHz AP RPS and can originate
+Ethernet TX through XPS.
 
 Do not combine software flow offload with SQM/CAKE when accurate shaping is
 required. Like stock SFE, a fast path avoids work that a shaper expects to see.
@@ -317,6 +344,9 @@ separately.
   project rather than a small EDMA patch.
 - RX page-mode code from Linux 3.18: the correct modern follow-up is a measured
   page-pool conversion, not a verbatim port.
+- Batched RX producer updates: the OEM's 16-descriptor batch is a candidate
+  for reducing MMIO writes. Measure descriptor starvation and burst latency
+  when adapting it to the modern IPQESS refill path.
 
 ## Broader OEM networking binary audit
 
@@ -336,22 +366,29 @@ ARL is a bufferbloat/QoS feature, not part of Gale's SFE routing fast path. A
 modern OpenWrt implementation should build an adaptive controller around CAKE
 rather than forward-porting the Linux 3.18 qdisc and its direct TCP internals.
 
-The OEM ath10k/mac80211 modules also contain custom airtime-fairness, per-TID
-FQ-CoDel, queue-limit, aggregation, bursting, RTS, and latency-statistics
-controls. Modern OpenWrt mac80211 already provides newer airtime scheduling,
-FQ-CoDel, and AQL, but Google's exact optional per-TID/Stadia policy is not
-reproduced by these routing patches.
+The OEM mac80211 `aqm_write` (`0x550d0`) supports per-TID CoDel target and
+interval. The extracted `ap-controller` protobuf descriptor at `0x8bca4`
+declares `enforce_qos_stadia_features` with default `false`. The matching
+`ap-wireless-qos.conf` profile sets target/interval to 35/150 ms for
+TIDs 0–4 and 6–7 and 60/300 ms for TID 5. It allows 3 A-MSDUs and
+64 A-MPDUs and disables forced RTS. The OpenWrt service applies the CoDel
+and aggregation values and leaves RTS to the OpenWrt wireless config.
+
+Modern mac80211 supplies airtime scheduling and AQL. OEM ath10k airtime
+limits, release quantum, and TX bursting use different driver and firmware
+interfaces and remain candidates for a separate Wi-Fi benchmark.
 
 Other audited behavior includes SFE bypass/flush coordination while QoS is
 active, multicast-to-unicast policy, and a shorter established conntrack
-timeout. No hidden NSS, ECM, PPE, or other hardware routed-flow driver was
-found. `fast-classifier.ko` is installed but no OEM init job loads it.
+timeout than its 3.18 kernel default. OEM initialization sets that timeout
+to 172800 s. OpenWrt's maintained default is 7440 s. No NSS, ECM, or PPE
+routed-flow driver was found in the matching module inventory.
+`fast-classifier.ko` is installed but no OEM init job loads it.
 
 ## Validation and benchmark plan
 
-The patches were applied through the complete OpenWrt Linux 6.18.38 target
-prepare step and compiled with the ARM cross-compiler. Gale runtime diagnostics
-confirmed the four Ethernet TX queues, XPS/RPS masks, RFS sizing, interrupt
+Earlier 6.18.38 Gale runtime diagnostics confirmed four Ethernet TX queues,
+XPS/RPS masks, RFS sizing, interrupt
 moderation, non-threaded NAPI, and exact EDMA/ath10k IRQ affinity. They also
 identified the missing RX-ring-count callback fixed by patch 723; that final
 RSS programming path requires validation with the rebuilt image.
@@ -361,6 +398,7 @@ On Gale, verify:
 ```sh
 ethtool -k eth0
 ethtool -c eth0
+ethtool -g eth0
 ethtool -x eth0
 ethtool -S eth0
 ls -l /sys/class/net/eth0/queues

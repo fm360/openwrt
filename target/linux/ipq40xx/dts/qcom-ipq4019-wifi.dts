@@ -442,6 +442,8 @@
 };
 
 &gmac {
+	qcom,dma-ring-size = <512>;
+
 	/*
 	 * Exact Gale OEM RSS register sequence from gale-platform.conf. It
 	 * balances RX over rings 0, 2 and 4 while leaving ring 6/CPU3 free for

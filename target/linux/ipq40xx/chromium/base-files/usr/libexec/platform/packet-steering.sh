@@ -159,12 +159,13 @@ apply_wifi_rps()
 			[ -e "$net_path/phy80211" ] || continue
 			net_phy="$(readlink -f "$net_path/phy80211")"
 			[ "$net_phy" = "$phy_real" ] || continue
-			# All interfaces on a radio share its RPS mask, including
-			# 802.11s mesh.  Stock Gale steered by radio, never by
-			# interface role, and pinning the mesh backhaul to CPU0
-			# would stack it on top of the Ethernet IRQs and the
-			# 2.4 GHz radio's interrupt work.
+			# OEM gwifi_init.sh steers AP interfaces by radio.
+			# OEM ap-mesh.conf places both mesh interfaces on CPU0.
 			iface_mask="$mask"
+			if iw dev "${net_path##*/}" info 2>/dev/null \
+				| grep -q '^[[:space:]]*type mesh point$'; then
+				iface_mask=1
+			fi
 
 			for device_path in "$net_path"/queues/rx-*; do
 				write_value "$device_path/rps_cpus" "$iface_mask"
