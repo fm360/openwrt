@@ -8,16 +8,12 @@ exposes both knobs through the per-phy "aqm" debugfs file:
   echo "fq_target <tid> <usec>"   > /sys/kernel/debug/ieee80211/phyX/aqm
   echo "fq_interval <tid> <usec>" > /sys/kernel/debug/ieee80211/phyX/aqm
 
-The OEM userland (ap-wireless-qos.conf) relies on this to run TID 5
-(video) with a longer 60ms/300ms target/interval while the other TIDs
-get 25ms/150ms, trading a little video-queue latency for fewer CoDel
-drops on bursty high-rate streams.
+OEM ap-wireless-qos.conf gives video TID 5 a longer target and interval
+to absorb bursty traffic. It passes raw CoDel ticks to the OEM driver.
 
-Implement the same interface: local->cparams becomes an 8-entry array
-indexed by "tid & 7" (the vif TXQ, tid 16, maps to the BE entry), the
-defaults are unchanged (20ms/100ms, ECN on), and the aqm debugfs file
-learns the OEM read/write syntax.  Behavior is identical to mainline
-until somebody writes to the new knobs.
+Use an independent parameter set for each of the 16 data TIDs. The vif
+TXQ, TID 16, uses the best-effort entry. Preserve the mainline defaults
+(20 ms/100 ms, ECN on) and the OpenWrt debugfs microsecond interface.
 
 --- a/net/mac80211/ieee80211_i.h
 +++ b/net/mac80211/ieee80211_i.h
@@ -28,9 +24,9 @@ until somebody writes to the new knobs.
 -	struct codel_params cparams;
 +	/*
 +	 * One CoDel parameter set per QoS TID, runtime-tunable through
-+	 * the phy "aqm" debugfs file.  Indexed by (tid & 7).
++	 * the phy "aqm" debugfs file.
 +	 */
-+	struct codel_params cparams[8];
++	struct codel_params cparams[IEEE80211_NUM_TIDS];
 
  	/* protects active_txqs and txqi->schedule_order */
  	spinlock_t active_txq_lock[IEEE80211_NUM_ACS];
@@ -41,7 +37,7 @@ until somebody writes to the new knobs.
  	local = container_of(fq, struct ieee80211_local, fq);
  	txqi = container_of(tin, struct txq_info, tin);
 -	cparams = &local->cparams;
-+	cparams = &local->cparams[txqi->txq.tid & 7];
++	cparams = &local->cparams[txqi->txq.tid % IEEE80211_NUM_TIDS];
  	cstats = &txqi->cstats;
 
  	if (flow == &tin->default_flow)

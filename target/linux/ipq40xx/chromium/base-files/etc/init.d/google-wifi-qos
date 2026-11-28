@@ -21,16 +21,15 @@ apply_phy() {
 
 	[ -e "$dbgfs/ath10k" ] || return 0
 
-	# OEM AQM defaults: 35 ms CoDel target / 150 ms interval on all TIDs
-	# except TID 5 (video), which runs 60ms/300ms to absorb bursty
-	# high-rate streams without CoDel overreacting.
+	# OEM aqm_write stores 1.024 us CoDel ticks. Convert the factory
+	# 35000/150000 and video TID 5's 60000/300000 to microseconds.
 	if [ -w "$aqm" ]; then
 		for tid in 0 1 2 3 4 6 7; do
-			echo "fq_target $tid 35000" > "$aqm" 2>/dev/null
-			echo "fq_interval $tid 150000" > "$aqm" 2>/dev/null
+			echo "fq_target $tid 35840" > "$aqm" 2>/dev/null
+			echo "fq_interval $tid 153600" > "$aqm" 2>/dev/null
 		done
-		echo "fq_target 5 60000" > "$aqm" 2>/dev/null
-		echo "fq_interval 5 300000" > "$aqm" 2>/dev/null
+		echo "fq_target 5 61440" > "$aqm" 2>/dev/null
+		echo "fq_interval 5 307200" > "$aqm" 2>/dev/null
 	fi
 
 	# Use the factory aggregation limits and let OpenWrt manage RTS.

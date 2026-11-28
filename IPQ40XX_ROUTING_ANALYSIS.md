@@ -366,13 +366,17 @@ ARL is a bufferbloat/QoS feature, not part of Gale's SFE routing fast path. A
 modern OpenWrt implementation should build an adaptive controller around CAKE
 rather than forward-porting the Linux 3.18 qdisc and its direct TCP internals.
 
-The OEM mac80211 `aqm_write` (`0x550d0`) supports per-TID CoDel target and
-interval. The extracted `ap-controller` protobuf descriptor at `0x8bca4`
+The OEM mac80211 `aqm_write` (`0x550d0`) accepts TIDs 0–15 and stores
+raw CoDel ticks. `fq_tin_dequeue_func` (`0x2d2a0`) uses 1.024 µs ticks.
+The port keeps its microsecond API and gives all 16 TIDs separate settings.
+The extracted `ap-controller` protobuf descriptor at `0x8bca4`
 declares `enforce_qos_stadia_features` with default `false`. The matching
-`ap-wireless-qos.conf` profile sets target/interval to 35/150 ms for
-TIDs 0–4 and 6–7 and 60/300 ms for TID 5. It allows 3 A-MSDUs and
-64 A-MPDUs and disables forced RTS. The OpenWrt service applies the CoDel
-and aggregation values and leaves RTS to the OpenWrt wireless config.
+`ap-wireless-qos.conf` profile writes 35000/150000 ticks for TIDs 0–4
+and 6–7, equivalent to 35840/153600 µs. TID 5 receives 60000/300000
+ticks, equivalent to 61440/307200 µs. The profile allows 3 A-MSDUs and
+64 A-MPDUs and disables forced RTS. The OpenWrt service applies the
+equivalent CoDel and aggregation values and leaves RTS to the wireless
+config.
 
 Modern mac80211 supplies airtime scheduling and AQL. OEM ath10k airtime
 limits, release quantum, and TX bursting use different driver and firmware
