@@ -1,0 +1,151 @@
+From: Gale OpenWrt contributors
+Subject: wifi: ath10k: expose radio temperature through OF thermal zones
+
+Let a board describe an ath10k radio as a thermal sensor and reuse
+its existing WMI temperature request for both thermal and hwmon.
+An unavailable reading reports no data without retry polling.
+
+diff --git a/drivers/net/wireless/ath/ath10k/thermal.c b/drivers/net/wireless/ath/ath10k/thermal.c
+index 9bb486f..163f6cc 100644
+--- a/drivers/net/wireless/ath/ath10k/thermal.c
++++ b/drivers/net/wireless/ath/ath10k/thermal.c
+@@ -5,6 +5,7 @@
+  */
+
+ #include <linux/device.h>
++#include <linux/of.h>
+ #include <linux/sysfs.h>
+ #include <linux/thermal.h>
+ #include <linux/hwmon.h>
+@@ -59,13 +60,10 @@ static const struct thermal_cooling_device_ops ath10k_thermal_ops = {
+ 	.set_cur_state = ath10k_thermal_set_cur_throttle_state,
+ };
+
+-static ssize_t ath10k_thermal_show_temp(struct device *dev,
+-					struct device_attribute *attr,
+-					char *buf)
++static int ath10k_thermal_get_temp(struct ath10k *ar, int *temp)
+ {
+-	struct ath10k *ar = dev_get_drvdata(dev);
+-	int ret, temperature;
+ 	unsigned long time_left;
++	int ret;
+
+ 	mutex_lock(&ar->conf_mutex);
+
+@@ -96,16 +94,37 @@ static ssize_t ath10k_thermal_show_temp(struct device *dev,
+ 	}
+
+ 	spin_lock_bh(&ar->data_lock);
+-	temperature = ar->thermal.temperature;
+-	spin_unlock_bh(&ar->data_lock);
+-
+ 	/* display in millidegree celsius */
+-	ret = sysfs_emit(buf, "%d\n", temperature * 1000);
++	*temp = ar->thermal.temperature * 1000;
++	spin_unlock_bh(&ar->data_lock);
+ out:
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return ret;
+ }
+
++static ssize_t ath10k_thermal_show_temp(struct device *dev,
++					struct device_attribute *attr,
++					char *buf)
++{
++	int temp;
++	int ret = ath10k_thermal_get_temp(dev_get_drvdata(dev), &temp);
++
++	return ret ? ret : sysfs_emit(buf, "%d\n", temp);
++}
++
++static int ath10k_zone_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	/* An unavailable radio should not trigger thermal core polling. */
++	if (ath10k_thermal_get_temp(thermal_zone_device_priv(tz), temp))
++		*temp = THERMAL_TEMP_INVALID;
++
++	return 0;
++}
++
++static const struct thermal_zone_device_ops ath10k_thermal_zone_ops = {
++	.get_temp = ath10k_zone_get_temp,
++};
++
+ void ath10k_thermal_event_temperature(struct ath10k *ar, int temperature)
+ {
+ 	spin_lock_bh(&ar->data_lock);
+@@ -154,7 +173,9 @@ void ath10k_thermal_set_throttling(struct ath10k *ar)
+
+ int ath10k_thermal_register(struct ath10k *ar)
+ {
++	struct device *dev = ar->dev;
+ 	struct thermal_cooling_device *cdev;
++	struct thermal_zone_device *tz;
+ 	struct device *hwmon_dev;
+ 	int ret;
+
+@@ -189,18 +210,29 @@ int ath10k_thermal_register(struct ath10k *ar)
+ 	/* Avoid linking error on devm_hwmon_device_register_with_groups, I
+ 	 * guess linux/hwmon.h is missing proper stubs.
+ 	 */
+-	if (!IS_REACHABLE(CONFIG_HWMON))
+-		return 0;
++	if (IS_REACHABLE(CONFIG_HWMON)) {
++		hwmon_dev = devm_hwmon_device_register_with_groups(dev,
++								   "ath10k_hwmon",
++								   ar,
++								   ath10k_hwmon_groups);
++		if (IS_ERR(hwmon_dev)) {
++			ath10k_err(ar, "failed to register hwmon device: %ld\n",
++				   PTR_ERR(hwmon_dev));
++			ret = -EINVAL;
++			goto err_remove_link;
++		}
++	}
+
+-	hwmon_dev = devm_hwmon_device_register_with_groups(ar->dev,
+-							   "ath10k_hwmon", ar,
+-							   ath10k_hwmon_groups);
+-	if (IS_ERR(hwmon_dev)) {
+-		ath10k_err(ar, "failed to register hwmon device: %ld\n",
+-			   PTR_ERR(hwmon_dev));
+-		ret = -EINVAL;
+-		goto err_remove_link;
++	if (of_property_present(dev->of_node, "#thermal-sensor-cells")) {
++		tz = devm_thermal_of_zone_register(dev, 0, ar,
++						   &ath10k_thermal_zone_ops);
++		if (IS_ERR(tz))
++			ath10k_warn(ar, "failed to register thermal zone: %ld\n",
++				    PTR_ERR(tz));
++		else
++			ar->thermal.tz = tz;
+ 	}
++
+ 	return 0;
+
+ err_remove_link:
+@@ -212,6 +244,11 @@ err_cooling_destroy:
+
+ void ath10k_thermal_unregister(struct ath10k *ar)
+ {
++	if (ar->thermal.tz) {
++		devm_thermal_of_zone_unregister(ar->dev, ar->thermal.tz);
++		ar->thermal.tz = NULL;
++	}
++
+ 	if (!test_bit(WMI_SERVICE_THERM_THROT, ar->wmi.svc_map))
+ 		return;
+
+diff --git a/drivers/net/wireless/ath/ath10k/thermal.h b/drivers/net/wireless/ath/ath10k/thermal.h
+index fcfa3c2..ac1e8e3 100644
+--- a/drivers/net/wireless/ath/ath10k/thermal.h
++++ b/drivers/net/wireless/ath/ath10k/thermal.h
+@@ -14,6 +14,7 @@
+
+ struct ath10k_thermal {
+ 	struct thermal_cooling_device *cdev;
++	struct thermal_zone_device *tz;
+ 	struct completion wmi_sync;
+
+ 	/* protected by conf_mutex */

@@ -41,6 +41,20 @@
 		reg = <0x80000000 0x20000000>; /* 512MB */
 	};
 
+	thermal-zones {
+		wifi-2g-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&wifi0>;
+		};
+
+		wifi-5g-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&wifi1>;
+		};
+	};
+
 	soc {
 		edma@c080000 {
 			/*
@@ -520,11 +534,13 @@
 };
 
 &wifi0 {
+	#thermal-sensor-cells = <0>;
 	status = "okay";
 	qcom,calibration-variant = "GO_GALE";
 };
 
 &wifi1 {
+	#thermal-sensor-cells = <0>;
 	status = "okay";
 	pinctrl-0 = <&wifi1_1_pins>;
 	pinctrl-names = "default";

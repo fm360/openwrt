@@ -1,0 +1,21 @@
+From: Gale OpenWrt contributors
+Subject: dt-bindings: net: wireless: ath10k: describe radio temperature
+
+Document the optional thermal sensor cell for firmware temperature.
+Each ath10k radio node represents one sensor.
+
+diff --git a/Documentation/devicetree/bindings/net/wireless/qcom,ath10k.yaml b/Documentation/devicetree/bindings/net/wireless/qcom,ath10k.yaml
+index f2440d3..2e6e0b1 100644
+--- a/Documentation/devicetree/bindings/net/wireless/qcom,ath10k.yaml
++++ b/Documentation/devicetree/bindings/net/wireless/qcom,ath10k.yaml
+@@ -92,6 +92,10 @@ properties:
+
+   ieee80211-freq-limit: true
+
++  "#thermal-sensor-cells":
++    const: 0
++    description: Temperature of the radio as reported by the firmware.
++
+   qcom,calibration-data:
+     $ref: /schemas/types.yaml#/definitions/uint8-array
+     description:
