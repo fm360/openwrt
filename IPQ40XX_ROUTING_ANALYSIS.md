@@ -149,47 +149,57 @@ selects linear RX buffers with `qcom,page-mode = <0>`.
 
 ## Stock dual-band mesh and STP policy
 
-Gale does not use batman-adv, bonding, or a proprietary kernel multipath
-driver. The extracted root filesystem contains ordinary `bridge.ko`, `stp.ko`,
-and `mac80211.ko`, but no batman, bonding, or team module. Its mesh setup does
-the following:
+The OEM configures standard 802.11s independently on the two radios. Both
+can join and peer at the same time. The extracted module set has no
+batman-adv, bonding, or team driver.
 
-- creates `mesh-5000mhz` first and `mesh-2400mhz` second;
-- adds both standard 802.11s interfaces directly to `br-lan`;
-- enables HWMP root mode 3 and gate announcements only on the configured root;
-- uses Linux 802.1D STP to remove the resulting L2 loops.
+- The OEM job `etc/init/ap-mesh.conf` requires fixed channels and creates
+  `mesh-5000mhz` first, then `mesh-2400mhz`, when both bands are enabled.
+  Both use the same LAN bridge (`br-lan`, or `br-setup-mesh` for setup).
+- The newer task flow does the opposite. In IDA, `ap-controller` at
+  `0x113b7c` reads the two band enables separately. `libpal-internal.so`
+  at `0x2701a8` starts 2.4 GHz before 5 GHz and adds each enabled interface
+  to the selected bridge through the helper at `0x26fe3c`. The image alone
+  does not tell us which flags were provisioned on a running unit.
+- Both control flows set HWMP active-path and path-to-root timeouts to
+  `16000`. Both set root mode 3 and enable gate announcements on the
+  configured root and use 0 for both fields on other nodes. The 5 GHz RSSI
+  admission threshold comes from managed settings, not a fixed Gale value.
 
 The stripped OEM `ap-monitor` binary (SHA-256
 `27053a47c0de9df2a11e02a688f7886df802f0812bd77bb4cc952474cdf00611`)
-retains the source path `ap-daemons/monitor/stp_plugin.cc`. IDA analysis of
-that component shows that `StpPlugin`:
+retains the source path `ap-daemons/monitor/stp_plugin.cc`. Its
+`StpPlugin` excludes `mesh-2400mhz` from the watched mesh list
+(`0xe9a34`). With a watched wired-port list, it enables kernel STP if
+any watched wired port's `brport/state` is nonzero and disables STP
+otherwise (`0xeae1c`, `0xeae98`). It writes bridge priority as
+`(root_node ? 0x7f00 : 0x8000) - (unique_high_band_peers << 9)`
+(`0xea984`). The single upstream port selected at `0xea318` is a
+reporting choice: it can use ARP and the bridge FDB when more than one
+port is forwarding. It does not restrict the kernel forwarding path.
 
-- reads `bridge/stp_state` and each candidate's `brport/state`;
-- keeps a set of peers from high-band mesh interfaces, deliberately excluding
-  `mesh-2400mhz`;
-- writes bridge priority as
-  `(root_node ? 0x7f00 : 0x8000) - (unique_high_band_peers << 9)`;
-- records one upstream backhaul port;
-- resolves that port through the bridge FDB/root MAC if multiple ports are in
-  forwarding state.
+The OEM bridge module checks for the ordinary forwarding state at
+`br_forward` (`0x2a60`). Both mesh interfaces can carry traffic to
+different branches or when OEM STP is off. There is no evidence that
+the kernel or controller stripes a unicast flow across two links to
+the same peer. The OEM firewall also treats high-band mesh separately
+for some multicast traffic; that is not link aggregation.
 
-This is active-tree selection and failover, not packet striping. Other mesh
-ports may forward toward children elsewhere in the tree, so both bands can
-carry traffic across a whole topology, but a node does not aggregate two
-parallel upstream links for the same bridged flow.
+OpenWrt keeps STP enabled by default. Leaving both ports forwarding in
+an arbitrary topology can create a loop, and this port does not include
+the OEM controller's topology policy. With equal path costs,
+`gale-stp-policy` prefers 5 GHz (port priority 32) to 2.4 GHz (48) in an
+STP port-ID tie. That is an OpenWrt preference, not a universal OEM
+ordering. It uses the OEM bridge-priority formula with unique established
+high-band peers and detects root mode from joined mesh ports of that
+bridge. It does not change a bridge using userspace STP or with STP off.
 
-With equal wireless STP costs, creating 5 GHz first gives it the lower bridge
-port ID and wins the final STP tie. OpenWrt normally creates Gale's 2.4 GHz
-radio first. The `gale-stp-policy` service makes that implicit OEM ordering
-explicit: wired and 5 GHz ports retain priority 32 while the 2.4 GHz fallback
-uses priority 48. It also reproduces the OEM peer-count bridge-priority formula
-and updates it as peers change.
-
-A live OpenWrt capture confirmed the intended wired-AP case: Ethernet was the
-forwarding root path at cost 5, both mesh ports were blocked at cost 100, and
-both radios still had three established peers with no TX failures. Empty or
-nearly empty HWMP/data counters on those blocked mesh ports are expected and
-do not indicate a 5 GHz driver failure.
+In a wired OpenWrt AP capture, Ethernet was the forwarding root path
+at cost 5. Both mesh ports were blocked at cost 100, but each had three
+established peers. Low bridge data counters on those ports are
+consistent with STP, not a failed radio. On a wireless-only node with a
+redundant path to the same root, one bridge port may block even when
+both radios are healthy. HWMP peering and bridge forwarding are separate.
 
 ## Existing OpenWrt implementation
 
@@ -207,6 +217,10 @@ It does not provide NSS/ECM, SFE, a PPE backend, `ndo_flow_offload`, or a QCA8K
 TC flower/flow-block callback. Hardware flowtable mode must therefore remain
 disabled.
 
+The configured image also includes OpenWrt's existing `bridger` service,
+which uses tc eBPF for eligible L2 traffic. It is separate from routed
+software flow offload and is not part of the OEM port.
+
 ## Implemented changes
 
 | OpenWrt change | Exact OEM authority | Classification |
@@ -217,9 +231,12 @@ disabled.
 | Patch 723 ring reporting | Linux 6.18 ethtool requirements and Gale runtime diagnostics | OpenWrt compatibility fix |
 | Patch 724 exact RSS table | `gale-platform.conf` raw RSS patterns | Direct policy port via DT |
 | Patch 725 fixed 512-descriptor rings | `essedma.ko` probe and register setup | Direct policy port via DT |
+| Patch 726 batched RX refill | `essedma.ko` `edma_poll` and `edma_alloc_rx_buf` | Linux 6.18 NAPI and DMA adaptation |
 | nftables flow offload | `shortcut-fe*.ko` and `traffic-acceleration.conf` | Maintained functional substitute for SFE |
-| Shared-master RPS masks | Separate OEM LAN/WAN masks in `gale-platform.conf` | DSA topology adaptation |
-| `gale-stp-policy` | `ap-mesh.conf` ordering and IDA-recovered `StpPlugin` policy | Direct policy port plus deterministic netifd adaptation |
+| IRQ, XPS, RFS, and radio RPS | `gale-platform.conf`, `gwifi_init.sh`, `ap-mesh.conf` | Same masks for active queues and matching radio roles |
+| Shared-master Ethernet RPS | Separate OEM LAN/WAN masks in `gale-platform.conf` | DSA topology adaptation |
+| `gale-stp-policy` | IDA-recovered `StpPlugin` bridge-priority formula | Root-election port; OpenWrt retains its own loop protection |
+| Gale HWMP timeouts | `ap-mesh.conf` and `libpal-internal.so` at `0x270fdc` | Native nl80211, with explicit wireless configuration taking precedence |
 | Per-TID CoDel and aggregation | `mac80211.ko` and `ap-wireless-qos.conf` | Factory values with modern mac80211 and ath10k interfaces |
 
 ### Kernel patch 720: configurable interrupt moderation
@@ -283,6 +300,21 @@ The extra 1,536 RX buffers provide room for longer bursts and consume
 several MiB of RAM. Measure throughput, tail drops, and latency under load
 on hardware before attributing a throughput improvement to ring depth.
 
+### Kernel patch 726: batched RX refill
+
+OEM `edma_poll` (`0x3ca8`) waits until at least 16 descriptors need
+refilling, and flushes any remainder at poll end. `edma_alloc_rx_buf`
+(`0x18c0`) writes the producer index once per batch. The prior IPQESS
+driver wrote it after each new descriptor. The new implementation uses
+the same batch threshold and keeps the current kernel's skb allocation,
+DMA mapping, and GRO.
+
+If allocation fails, the driver publishes any successfully prepared
+descriptors and keeps the outstanding count. A delayed retry schedules
+NAPI even if a depleted ring cannot raise another interrupt. Only NAPI
+refills a live ring; stop cancels pending retry work. This applies to
+IPQESS on other IPQ40xx boards as well, without changing their ring depths.
+
 ### OpenWrt policy
 
 The Gale first-boot defaults now enable:
@@ -309,6 +341,10 @@ and applies the coordinated stock policy:
 - all XHCI interrupts on CPU2
 - RPS mask `1` for true 802.11s mesh interfaces on either radio
 
+Gale mesh interfaces use `16000` for both HWMP path timeouts unless set in
+wireless config. Secure and open mesh apply those defaults through the same
+nl80211 helper. Neither path enables mesh nor assigns a root automatically.
+
 Patch 722 gives the DSA `lan` and `wan` devices four software TX queues so
 the same XPS mapping can be retained through the DSA user device and IPQESS
 conduit. This feeds all four EDMA DMA rings; it does not add switch egress
@@ -328,7 +364,8 @@ Ethernet TX through XPS.
 Do not combine software flow offload with SQM/CAKE when accurate shaping is
 required. Like stock SFE, a fast path avoids work that a shaper expects to see.
 Disable `flow_offloading` before enabling SQM and benchmark that configuration
-separately.
+separately. A dumb AP bridging client traffic does not get a routed-flow
+speedup from this setting.
 
 ## Deliberately not ported
 
@@ -342,11 +379,11 @@ separately.
 - NSS/ECM/PPE hardware NAT: no matching Gale firmware/control plane exists,
   and the current DSA/netfilter integration would be a separate experimental
   project rather than a small EDMA patch.
-- RX page-mode code from Linux 3.18: the correct modern follow-up is a measured
-  page-pool conversion, not a verbatim port.
-- Batched RX producer updates: the OEM's 16-descriptor batch is a candidate
-  for reducing MMIO writes. Measure descriptor starvation and burst latency
-  when adapting it to the modern IPQESS refill path.
+- RX page-mode code from Linux 3.18: stock Gale's DTS disables it. A modern
+  page-pool conversion is a separate experiment, not an OEM parity change.
+- OEM conditional STP disable, cloud mesh admission, and multicast policy:
+  none is needed to establish both links, and reproducing the STP toggle
+  without the rest of the topology policy can create a forwarding loop.
 
 ## Broader OEM networking binary audit
 
@@ -396,6 +433,15 @@ XPS/RPS masks, RFS sizing, interrupt
 moderation, non-threaded NAPI, and exact EDMA/ath10k IRQ affinity. They also
 identified the missing RX-ring-count callback fixed by patch 723; that final
 RSS programming path requires validation with the rebuilt image.
+
+Test mesh with a wired AP, a wireless-only AP with both bands peered, and a
+wireless-only AP with just one band peered. Keep STP enabled. For each mesh
+interface, compare `iw dev <mesh> station dump` for peering, `iw dev <mesh>
+mpath dump` for HWMP routes, and `/sys/class/net/<mesh>/brport/state` for
+bridge forwarding. Confirm each timeout with `iw dev <mesh> get mesh_param`
+using `mesh_hwmp_active_path_timeout` and `mesh_hwmp_active_path_to_root_timeout`.
+Measure RX throughput, drops, and latency before and after patch 726; a
+reduction in producer writes by itself does not establish a speedup.
 
 On Gale, verify:
 

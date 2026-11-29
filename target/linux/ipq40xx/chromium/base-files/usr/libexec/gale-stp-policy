@@ -59,21 +59,16 @@ interface_band()
 
 apply_port_priorities()
 {
-	local band interface path priority
+	local band interface path priority found=0
 
 	for path in "/sys/class/net/$BRIDGE/brif/"*; do
 		[ -e "$path" ] || continue
 		interface="${path##*/}"
 		is_mesh_interface "$interface" || continue
+		found=1
 		band="$(interface_band "$interface")" || continue
 
-		# The OEM creates mesh-5000mhz before mesh-2400mhz.  Both have
-		# equal STP cost and default port priority, so 5 GHz wins the
-		# final port-ID tie.  netifd normally creates Gale's 2.4 GHz
-		# interface first.  Keep the default priority (32) for 5 GHz
-		# and wired ports, and put only the 2.4 GHz fallback one class
-		# later.  This recreates the OEM ordering without relying on
-		# unstable interface creation order.
+		# Prefer 5 GHz in an STP port-ID tie, regardless of creation order.
 		case "$band" in
 		5) priority=32 ;;
 		2) priority=48 ;;
@@ -83,6 +78,8 @@ apply_port_priorities()
 		write_if_changed "$path/priority" "$priority" \
 			"$interface STP port priority"
 	done
+
+	[ "$found" -eq 1 ]
 }
 
 count_high_band_peers()
@@ -98,31 +95,25 @@ count_high_band_peers()
 
 		iw dev "$interface" station dump 2>/dev/null
 	done |
-		awk '$1 == "Station" { print tolower($2) }' |
-		sort -u |
-		awk 'NF { count++ } END { print count + 0 }'
+		awk '$1 == "Station" { peer = tolower($2) }
+			$1 == "mesh" && $2 == "plink:" && $3 == "ESTAB" &&
+			    peer && !seen[peer]++ { count++ }
+			END { print count + 0 }'
 }
 
-inspect_mesh_root()
+is_mesh_root()
 {
-	local gate mode rootmode section="$1"
+	local interface path
 
-	config_get mode "$section" mode
-	[ "$mode" = "mesh" ] || return 0
+	for path in "/sys/class/net/$BRIDGE/brif/"*; do
+		[ -e "$path" ] || continue
+		interface="${path##*/}"
+		is_mesh_interface "$interface" || continue
+		[ "$(iw dev "$interface" get mesh_param mesh_hwmp_rootmode +			2>/dev/null)" = "3" ] || continue
+		[ "$(iw dev "$interface" get mesh_param mesh_gate_announcements +			2>/dev/null)" = "1" ] && return 0
+	done
 
-	config_get rootmode "$section" mesh_hwmp_rootmode 0
-	config_get gate "$section" mesh_gate_announcements 0
-	case "$rootmode:$gate" in
-	0:0) ;;
-	*) mesh_root=1 ;;
-	esac
-}
-
-detect_mesh_root()
-{
-	mesh_root=0
-	config_load wireless
-	config_foreach inspect_mesh_root wifi-iface
+	return 1
 }
 
 apply_bridge_priority()
@@ -131,7 +122,6 @@ apply_bridge_priority()
 
 	[ -w "/sys/class/net/$BRIDGE/bridge/priority" ] || return 0
 
-	detect_mesh_root
 	peer_count="$(count_high_band_peers)"
 	case "$peer_count" in
 	''|*[!0-9]*) peer_count=0 ;;
@@ -143,7 +133,7 @@ apply_bridge_priority()
 	# before arithmetic so corrupted station output cannot underflow
 	# the 16-bit bridge priority.
 	[ "$peer_count" -le 63 ] || peer_count=63
-	if [ "$mesh_root" -eq 1 ]; then
+	if is_mesh_root; then
 		base=32512
 	else
 		base=32768
@@ -157,10 +147,14 @@ apply_bridge_priority()
 
 apply_policy()
 {
-	is_gale || return 0
-	[ -d "/sys/class/net/$BRIDGE/brif" ] || return 0
+	local state path="/sys/class/net/$BRIDGE/bridge/stp_state"
 
-	apply_port_priorities
+	is_gale || return 0
+	[ -r "$path" ] || return 0
+	read -r state < "$path"
+	[ "$state" = "1" ] || return 0
+
+	apply_port_priorities || return 0
 	apply_bridge_priority
 }
 

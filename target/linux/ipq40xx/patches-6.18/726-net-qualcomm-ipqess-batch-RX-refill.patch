@@ -1,0 +1,251 @@
+From: Gale OpenWrt contributors
+Subject: net: qualcomm: ipqess: batch RX descriptor publication
+
+OEM Gale EDMA refills the RX ring after consuming 16 descriptors and
+flushes the remainder at poll end. Batch the producer register writes
+in IPQESS while retaining the kernel's NAPI allocation and DMA APIs.
+
+Keep refill accounting and DMA ring updates in NAPI. If a partial
+allocation leaves no buffers for an interrupt, delayed work schedules
+another poll instead of trying to own the ring separately.
+
+diff --git a/drivers/net/ethernet/qualcomm/ipqess/ipqess.c b/drivers/net/ethernet/qualcomm/ipqess/ipqess.c
+index 9261a45..bd2ba53 100644
+--- a/drivers/net/ethernet/qualcomm/ipqess/ipqess.c
++++ b/drivers/net/ethernet/qualcomm/ipqess/ipqess.c
+@@ -12,6 +12,7 @@
+ #include <linux/dsa/oob.h>
+ #include <linux/if_vlan.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -31,6 +32,8 @@
+ #define IPQESS_RRD_SIZE		16
+ #define IPQESS_NEXT_IDX(X, Y)  (((X) + 1) & ((Y) - 1))
+ #define IPQESS_TX_DMA_BUF_LEN	0x3fff
++#define IPQESS_RX_REFILL_BATCH	16
++#define IPQESS_RX_REFILL_RETRY_MS	20
+
+ static void ipqess_w32(struct ipqess *ess, u32 reg, u32 val)
+ {
+@@ -189,14 +192,18 @@ static int ipqess_rx_buf_prepare(struct ipqess_buf *buf,
+ 	rx_ring->hw_desc[rx_ring->head] = (struct ipqess_rx_desc *)buf->dma;
+ 	rx_ring->head = (rx_ring->head + 1) & ring_mask;
+
++	return 0;
++}
++
++static void ipqess_rx_publish(struct ipqess_rx_ring *rx_ring)
++{
++	u32 ring_mask = rx_ring->ess->ring_size - 1;
++
+ 	ipqess_m32(rx_ring->ess, IPQESS_RFD_PROD_IDX_BITS,
+ 		   (rx_ring->head - 1) & ring_mask,
+ 		   IPQESS_REG_RFD_IDX_Q(rx_ring->idx));
+-
+-	return 0;
+ }
+
+-/* locking is handled by the caller */
+ static int ipqess_rx_buf_alloc_napi(struct ipqess_rx_ring *rx_ring)
+ {
+ 	struct ipqess_buf *buf = &rx_ring->buf[rx_ring->head];
+@@ -221,26 +228,29 @@ static int ipqess_rx_buf_alloc(struct ipqess_rx_ring *rx_ring)
+ 	return ipqess_rx_buf_prepare(buf, rx_ring);
+ }
+
+-static void ipqess_refill_work(struct work_struct *work)
++static bool ipqess_rx_refill(struct ipqess_rx_ring *rx_ring)
+ {
+-	struct ipqess_rx_ring_refill *rx_refill = container_of(work,
+-		struct ipqess_rx_ring_refill, refill_work);
+-	struct ipqess_rx_ring *rx_ring = rx_refill->rx_ring;
+-	int refill = 0;
+-
+-	/* don't let this loop by accident. */
+-	while (atomic_dec_and_test(&rx_ring->refill_count)) {
+-		napi_disable(&rx_ring->napi_rx);
+-		if (ipqess_rx_buf_alloc(rx_ring)) {
+-			refill++;
+-			dev_dbg(rx_ring->ppdev,
+-				"Not all buffers were reallocated");
+-		}
+-		napi_enable(&rx_ring->napi_rx);
++	u16 pending = rx_ring->refill_pending;
++
++	while (rx_ring->refill_pending) {
++		if (ipqess_rx_buf_alloc_napi(rx_ring))
++			break;
++		rx_ring->refill_pending--;
+ 	}
+
+-	if (atomic_add_return(refill, &rx_ring->refill_count))
+-		schedule_work(&rx_refill->refill_work);
++	if (rx_ring->refill_pending != pending)
++		ipqess_rx_publish(rx_ring);
++
++	return !rx_ring->refill_pending;
++}
++
++static void ipqess_refill_work(struct work_struct *work)
++{
++	struct ipqess_rx_ring *rx_ring = container_of(
++		to_delayed_work(work), struct ipqess_rx_ring, refill_work);
++
++	/* An empty ring cannot raise another RX interrupt. */
++	napi_schedule(&rx_ring->napi_rx);
+ }
+
+ static int ipqess_rx_ring_alloc(struct ipqess *ess)
+@@ -270,13 +280,14 @@ static int ipqess_rx_ring_alloc(struct ipqess *ess)
+ 		if (!ess->rx_ring[i].hw_desc)
+ 			return -ENOMEM;
+
+-		ess->rx_refill[i].rx_ring = &ess->rx_ring[i];
+-		INIT_WORK(&ess->rx_refill[i].refill_work, ipqess_refill_work);
++		INIT_DELAYED_WORK(&ess->rx_ring[i].refill_work,
++				  ipqess_refill_work);
+
+ 		for (j = 0; j < ess->ring_size; j++)
+ 			if (ipqess_rx_buf_alloc(&ess->rx_ring[i]) < 0)
+ 				return -ENOMEM;
+
++		ipqess_rx_publish(&ess->rx_ring[i]);
+ 		ipqess_w32(ess, IPQESS_REG_RFD_BASE_ADDR_Q(ess->rx_ring[i].idx),
+ 			   (u32)(ess->rx_ring[i].dma));
+ 	}
+@@ -298,8 +309,7 @@ static void ipqess_rx_ring_free(struct ipqess *ess)
+ 		if (!ess->rx_ring[i].hw_desc)
+ 			continue;
+
+-		cancel_work_sync(&ess->rx_refill[i].refill_work);
+-		atomic_set(&ess->rx_ring[i].refill_count, 0);
++		cancel_delayed_work_sync(&ess->rx_ring[i].refill_work);
+
+ 		for (j = 0; j < ess->ring_size; j++) {
+ 			if (!ess->rx_ring[i].buf[j].skb)
+@@ -329,6 +339,7 @@ static int ipqess_rx_poll(struct ipqess_rx_ring *rx_ring, int budget)
+ {
+ 	u32 ring_size = rx_ring->ess->ring_size;
+ 	u32 length = 0, num_desc, tail, rx_ring_tail;
++	bool refill_failed = false;
+ 	int done = 0;
+
+ 	rx_ring_tail = rx_ring->tail;
+@@ -431,6 +442,12 @@ static int ipqess_rx_poll(struct ipqess_rx_ring *rx_ring, int budget)
+
+ 		if (likely(rx_ring->ess->dsa_ports)) {
+ 			tag_info = skb_ext_add(skb, SKB_EXT_DSA_OOB);
++			if (!tag_info) {
++				dev_core_stats_rx_dropped_inc(skb->dev);
++				dev_kfree_skb_any(skb);
++				done++;
++				goto skip;
++			}
+ 			tag_info->port = FIELD_GET(IPQESS_RRD_PORT_ID_MASK,
+ 						   le16_to_cpu(rd->rrd1));
+ 		}
+@@ -442,24 +459,24 @@ static int ipqess_rx_poll(struct ipqess_rx_ring *rx_ring, int budget)
+
+ 		done++;
+ skip:
+-
+-		num_desc += atomic_xchg(&rx_ring->refill_count, 0);
+-		while (num_desc) {
+-			if (ipqess_rx_buf_alloc_napi(rx_ring)) {
+-				num_desc = atomic_add_return(num_desc,
+-							     &rx_ring->refill_count);
+-				if (num_desc >= DIV_ROUND_UP(ring_size * 4, 7))
+-					schedule_work(&rx_ring->ess->rx_refill[rx_ring->ring_id].refill_work);
+-				break;
+-			}
+-			num_desc--;
+-		}
++		rx_ring->refill_pending += max_t(u32, num_desc, 1);
++		if (!refill_failed &&
++		    rx_ring->refill_pending >= IPQESS_RX_REFILL_BATCH)
++			refill_failed = !ipqess_rx_refill(rx_ring);
+ 	}
+
++	if (!refill_failed)
++		ipqess_rx_refill(rx_ring);
++
+ 	ipqess_w32(rx_ring->ess, IPQESS_REG_RX_SW_CONS_IDX_Q(rx_ring->idx),
+ 		   rx_ring_tail);
+ 	rx_ring->tail = rx_ring_tail;
+
++	if (rx_ring->refill_pending)
++		schedule_delayed_work(
++			&rx_ring->refill_work,
++			msecs_to_jiffies(IPQESS_RX_REFILL_RETRY_MS));
++
+ 	return done;
+ }
+
+@@ -537,6 +554,9 @@ static int ipqess_rx_napi(struct napi_struct *napi, int budget)
+ 	int rx_done;
+ 	u32 status;
+
++	if (!budget)
++		return 0;
++
+ 	do {
+ 		ipqess_w32(ess, IPQESS_REG_RX_ISR, rx_mask);
+ 		rx_done = ipqess_rx_poll(rx_ring, remaining_budget);
+@@ -646,6 +666,10 @@ static int ipqess_open(struct net_device *netdev)
+ 	}
+
+ 	ipqess_irq_enable(ess);
++	for (i = 0; i < IPQESS_NETDEV_QUEUES; i++)
++		if (READ_ONCE(ess->rx_ring[i].refill_pending))
++			napi_schedule(&ess->rx_ring[i].napi_rx);
++
+ 	phylink_start(ess->phylink);
+ 	netif_tx_start_all_queues(netdev);
+
+@@ -666,6 +690,7 @@ static int ipqess_stop(struct net_device *netdev)
+
+ 		napi_disable(&ess->tx_ring[i].napi_tx);
+ 		napi_disable(&ess->rx_ring[i].napi_rx);
++		cancel_delayed_work_sync(&ess->rx_ring[i].refill_work);
+
+ 		qid = ess->tx_ring[i].idx;
+ 		devm_free_irq(&netdev->dev,
+diff --git a/drivers/net/ethernet/qualcomm/ipqess/ipqess.h b/drivers/net/ethernet/qualcomm/ipqess/ipqess.h
+index ac40e37..98034ad 100644
+--- a/drivers/net/ethernet/qualcomm/ipqess/ipqess.h
++++ b/drivers/net/ethernet/qualcomm/ipqess/ipqess.h
+@@ -10,6 +10,8 @@
+ #ifndef _IPQESS_H_
+ #define _IPQESS_H_
+
++#include <linux/workqueue.h>
++
+ #define IPQESS_NETDEV_QUEUES	4
+
+ #define IPQESS_TPD_EOP_SHIFT 31
+@@ -149,12 +151,8 @@ struct ipqess_rx_ring {
+ 	dma_addr_t dma;
+ 	u16 head;
+ 	u16 tail;
+-	atomic_t refill_count;
+-};
+-
+-struct ipqess_rx_ring_refill {
+-	struct ipqess_rx_ring *rx_ring;
+-	struct work_struct refill_work;
++	u16 refill_pending;
++	struct delayed_work refill_work;
+ };
+
+ #define IPQESS_IRQ_NAME_LEN	32
+@@ -184,7 +182,6 @@ struct ipqess {
+ 	spinlock_t stats_lock;
+ 	struct net_device_stats stats;
+
+-	struct ipqess_rx_ring_refill rx_refill[IPQESS_NETDEV_QUEUES];
+ 	u32 tx_irq[IPQESS_MAX_TX_QUEUE];
+ 	char tx_irq_names[IPQESS_MAX_TX_QUEUE][IPQESS_IRQ_NAME_LEN];
+ 	u32 rx_irq[IPQESS_MAX_RX_QUEUE];

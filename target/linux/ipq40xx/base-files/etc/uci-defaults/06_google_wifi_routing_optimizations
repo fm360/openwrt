@@ -12,21 +12,16 @@ uci -q set firewall.@defaults[0].flow_offloading='1'
 uci -q set firewall.@defaults[0].flow_offloading_hw='0'
 uci -q commit firewall
 
-# Spread protocol processing over the four Cortex-A7 CPUs.  The IPQESS driver
-# already exposes four RX/TX queues and uses threaded NAPI.
+# Spread protocol processing over the four Cortex-A7 CPUs. The Gale steering
+# helper coordinates the four IPQESS queue pairs with non-threaded NAPI.
 uci -q get network.globals.packet_steering >/dev/null || \
 	uci -q set network.globals='globals'
 uci -q set network.globals.packet_steering='1'
 uci -q set network.globals.steering_flows='256'
 
-# Stock Gale keeps multi-AP topologies with mixed wired and wireless
-# backhaul loop-free with plain 802.1D STP on br-lan, orchestrated by
-# ap-monitor's StpPlugin.  The timers follow the OEM go/js-stp derivation
-# in gwifi_init.sh (forward delay 3s, max age 6s), sized for a ~3 hop
-# home mesh - do not reuse them for larger bridged networks.  The
-# The runtime gale-stp-policy service below supplies ap-monitor's missing
-# root-election policy and preserves the OEM 5 GHz-before-2.4 GHz STP
-# tie-break independently of netifd's wireless interface creation order.
+# Keep STP enabled by default because OpenWrt does not have the OEM mesh
+# controller's topology policy. The OEM timers are sized for a roughly
+# three-hop home mesh. The Gale service updates root-election priorities.
 brlan_section=""
 find_brlan_device() {
 	local name

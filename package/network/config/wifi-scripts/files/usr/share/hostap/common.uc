@@ -166,6 +166,11 @@ function wdev_set_mesh_params(name, data)
 		mesh_cfg[mesh_params[key]] = int(val);
 	}
 
+	if (trim(readfile("/tmp/sysinfo/board_name") ?? "") == "google,wifi") {
+		mesh_cfg.hwmp_active_path_timeout ??= 16000;
+		mesh_cfg.hwmp_path_to_root_timeout ??= 16000;
+	}
+
 	if (!length(mesh_cfg))
 		return null;
 
